@@ -1,0 +1,70 @@
+// tests/test.mirs
+// mirorm-mysql 端到端 TCP 协议测试（连接本地回环测试端口 MYSQL_TEST_PORT 验证 v10 握手、INSERT last_insert_id、SELECT 与事务）
+
+import { load_u8 } from "std/cpu";
+import { println } from "std/io";
+import { Str, cstr_len } from "std/str";
+import { Env } from "std/env";
+import { JsonDoc } from "std/object";
+import { Orm } from "github.com/FireGuo1145/mirorm/mirorm";
+import { MySql } from "../src/mysql";
+
+fn parse_port_env() -> i64 {
+    let p: i64 = Env.get_cstr("MYSQL_TEST_PORT");
+    if p == 0 { return 13306; }
+    let sl: i64 = cstr_len(p);
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < sl {
+        let c: i64 = load_u8(p + i);
+        if c >= '0' && c <= '9' { v = v * 10 + (c - '0'); }
+        i += 1;
+    }
+    if v <= 0 { return 13306; }
+    return v;
+}
+
+fn fail(msg: []u8) -> i64 {
+    println(`[FAIL] ${msg}`);
+    return 1;
+}
+
+fn main() -> i64 {
+    let port: i64 = parse_port_env();
+    let (drv, err) = MySql.connect("127.0.0.1", port, "root", "pass123", "mirorm_db");
+    if err.is_err() { return fail("MySql.connect failed"); }
+
+    var orm = Orm.open(drv);
+
+    // 1. Repo.create -> 验证 MySQL OK_Packet 自动提取 last_insert_id
+    var users = orm.repo("users");
+    var doc = JsonDoc.create();
+    doc.set_str("name", "Alice");
+    doc.set_i64("age", 26);
+    let (new_id, cerr) = users.create(doc);
+    if cerr.is_err() || new_id != 108 { return fail("expected last_insert_id == 108"); }
+
+    // 2. 流式查询 -> 验证 ColumnDefinition41 + TextResultsetRow + Row 点号访问
+    var q = orm.table("users");
+    q.where_gte("age", 18);
+    let (rows, qerr) = q.all();
+    if qerr.is_err() || rows.len() != 2 { return fail("query users failed"); }
+
+    let (r0, ok0) = rows.get(0);
+    if !ok0 || !Str.eq(r0.name.str_or(""), "Alice") || r0.get_i64_or("age", 0) != 26 {
+        return fail("row 0 mismatch");
+    }
+    let (r1, ok1) = rows.get(1);
+    if !ok1 || !Str.eq(r1.name.str_or(""), "Bob") || r1.get_i64_or("age", 0) != 34 {
+        return fail("row 1 mismatch");
+    }
+
+    // 3. RAII Transaction BEGIN + COMMIT
+    let (tx, berr) = orm.begin();
+    if berr.is_err() { return fail("tx begin failed"); }
+    if tx.exec("UPDATE users SET age = 27 WHERE id = 108").is_err() { return fail("tx exec failed"); }
+    if tx.commit().is_err() { return fail("tx commit failed"); }
+
+    println("=== mirorm-mysql Wire Protocol v10 (SHA1/SHA256 + OK last_id + Resultset + Tx) ALL TESTS PASSED! ===");
+    return 0;
+}

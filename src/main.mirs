@@ -1,0 +1,23 @@
+// src/main.mirs
+// MirORM + mirorm-mysql (纯 Mirelia MySQL Wire Protocol v10) 使用示例
+
+import { println } from "std/io";
+import { Orm } from "github.com/FireGuo1145/mirorm/mirorm";
+import { MySql } from "./mysql";
+
+fn main() -> i64 {
+    println("=== MirORM + mirorm-mysql (Pure Mirelia Wire Protocol v10) ===");
+    let (drv, err) = MySql.connect("127.0.0.1", 3306, "root", "root", "test");
+    if err.is_err() {
+        println("[INFO] No MySQL server running on 127.0.0.1:3306 (expected in offline env).");
+        println("       Run `ccb test` to verify full wire-protocol handshake, CRUD & Tx over loopback TCP!");
+        return 0;
+    }
+    var orm = Orm.open(drv);
+    let (rows, qerr) = orm.raw_query("SELECT 1 AS ok, 'mirelia' AS engine");
+    if !qerr.is_err() {
+        let j = rows.to_json();
+        println(`[OK] MySQL replied: ${j.as_slice()}`);
+    }
+    return 0;
+}

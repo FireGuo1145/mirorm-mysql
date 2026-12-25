@@ -1,0 +1,14 @@
+{
+  "name": "github.com/FireGuo1145/mirorm-mysql",
+  "version": "0.1.0",
+  "description": "Pure-Mirelia, zero-libc MySQL Client/Server Wire Protocol v10 driver for MirORM over std/net TCP",
+  "repository": "https://github.com/FireGuo1145/mirorm-mysql",
+  "entry": "src/main.mirs",
+  "root": "src",
+  "test_entry": "tests/test.mirs",
+  "opt": "O2",
+  "dependencies": {},
+  "replace": {
+    "github.com/FireGuo1145/mirorm": "../mirorm"
+  }
+}

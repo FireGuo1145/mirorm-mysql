@@ -1,0 +1,716 @@
+// src/mysql.mirs
+// MirORM 纯 Mirelia MySQL Client/Server Wire Protocol v10 驱动（零 C、零 libc、纯 std/net TCP）
+// 支持：
+//   - IPv4 字面量与 DNS 域名解析连接
+//   - MySQL v10 Initial Handshake + HandshakeResponse41
+//   - caching_sha2_password (MySQL 8.0+ 默认) + mysql_native_password (内置纯 Mirelia SHA-1) + AuthSwitchRequest
+//   - COM_QUERY (0x03)：OK_Packet (自动提取 last_insert_id)、ERR_Packet、ColumnDefinition41 类型解码与 TextResultsetRow
+//   - COM_QUIT (0x01) 优雅断连与 RAII 自动清理
+
+import { load_u8, store_u8, load_u64, store_u64 } from "std/cpu";
+import { alloc_pages, free_pages, memcpy, memset, PAGE_SIZE } from "std/mem";
+import { StringBuilder, Str, make_slice } from "std/str";
+import { TcpStream, IpAddrV4, Dns } from "std/net";
+import { Crypto } from "std/crypto";
+import { Error, ERR_IO, ERR_INVALID } from "std/err";
+import { Driver } from "github.com/FireGuo1145/mirorm/driver";
+
+// =============================================================================
+// 1. Little-Endian / Length-Encoded 编解码与 TCP 精确读写
+// =============================================================================
+
+fn put_u32_le(mut sb: StringBuilder, v: i64) -> void {
+    sb.append_byte(v & 255);
+    sb.append_byte((v >> 8) & 255);
+    sb.append_byte((v >> 16) & 255);
+    sb.append_byte((v >> 24) & 255);
+}
+
+fn read_lenenc_int(p: i64, off: i64, end: i64) -> (i64, i64) {
+    // 返回 (value, next_off)
+    if off >= end { return (0, end); }
+    let b: i64 = load_u8(p + off);
+    if b < 251 { return (b, off + 1); }
+    if b == 252 && off + 3 <= end {
+        let v: i64 = load_u8(p + off + 1) | (load_u8(p + off + 2) << 8);
+        return (v, off + 3);
+    }
+    if b == 253 && off + 4 <= end {
+        let v: i64 = load_u8(p + off + 1) | (load_u8(p + off + 2) << 8) | (load_u8(p + off + 3) << 16);
+        return (v, off + 4);
+    }
+    if b == 254 && off + 9 <= end {
+        var v: i64 = 0;
+        var k: i64 = 0;
+        while k < 8 {
+            v = v | (load_u8(p + off + 1 + k) << (k * 8));
+            k += 1;
+        }
+        return (v, off + 9);
+    }
+    return (0, off + 1);
+}
+
+fn my_read_exact(sock: TcpStream, buf: i64, need: i64) -> bool {
+    var got: i64 = 0;
+    while got < need {
+        let (n, err): (i64, Error) = sock.read(buf + got, need - got);
+        if err.is_err() || n <= 0 { return false; }
+        got += n;
+    }
+    return true;
+}
+
+fn my_write_all(sock: TcpStream, ptr: i64, len: i64) -> bool {
+    var sent: i64 = 0;
+    while sent < len {
+        let (n, err): (i64, Error) = sock.write_raw(ptr + sent, len - sent);
+        if err.is_err() || n <= 0 { return false; }
+        sent += n;
+    }
+    return true;
+}
+
+fn my_read_pkt(sock: TcpStream, hdr4: i64) -> (i64, i64, i64, i64) {
+    // 返回 (seq_id, payload_buf, payload_len, payload_cap)；失败时 seq_id = -1
+    if !my_read_exact(sock, hdr4, 4) {
+        return (-1, 0, 0, 0);
+    }
+    let plen: i64 = load_u8(hdr4) | (load_u8(hdr4 + 1) << 8) | (load_u8(hdr4 + 2) << 16);
+    let seq: i64 = load_u8(hdr4 + 3);
+    if plen == 0 {
+        return (seq, 0, 0, 0);
+    }
+    let cap: i64 = ((plen + 1 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    let pbuf: i64 = alloc_pages(cap);
+    if !my_read_exact(sock, pbuf, plen) {
+        free_pages(pbuf, cap);
+        return (-1, 0, 0, 0);
+    }
+    store_u8(pbuf + plen, 0);
+    return (seq, pbuf, plen, cap);
+}
+
+fn my_write_pkt(sock: TcpStream, seq: i64, payload_p: i64, payload_l: i64) -> bool {
+    var frame: StringBuilder = StringBuilder.create_with_cap(payload_l + 4);
+    frame.append_byte(payload_l & 255);
+    frame.append_byte((payload_l >> 8) & 255);
+    frame.append_byte((payload_l >> 16) & 255);
+    frame.append_byte(seq & 255);
+    if payload_l > 0 {
+        frame.append_raw(payload_p, payload_l);
+    }
+    let ok: bool = my_write_all(sock, frame.buf, frame.len);
+    frame.destroy();
+    return ok;
+}
+
+fn resolve_host_ipv4(host: []u8) -> (IpAddrV4, bool) {
+    let hp: i64 = host.ptr as i64;
+    let hl: i64 = host.len as i64;
+    var parts: i64 = alloc_pages(PAGE_SIZE);
+    var pidx: i64 = 0;
+    var cur: i64 = 0;
+    var has_digit: bool = false;
+    var ok_lit: bool = true;
+    var i: i64 = 0;
+    while i < hl {
+        let c: i64 = load_u8(hp + i);
+        if c >= '0' && c <= '9' {
+            cur = cur * 10 + (c - '0');
+            has_digit = true;
+            if cur > 255 { ok_lit = false; break; }
+        } else if c == '.' && has_digit && pidx < 3 {
+            store_u64(parts + pidx * 8, cur);
+            pidx += 1;
+            cur = 0;
+            has_digit = false;
+        } else {
+            ok_lit = false;
+            break;
+        }
+        i += 1;
+    }
+    if ok_lit && has_digit && pidx == 3 {
+        let a: i64 = load_u64(parts + 0);
+        let b: i64 = load_u64(parts + 8);
+        let c2: i64 = load_u64(parts + 16);
+        let d: i64 = cur;
+        free_pages(parts, PAGE_SIZE);
+        return (IpAddrV4 { a: a, b: b, c: c2, d: d }, true);
+    }
+    free_pages(parts, PAGE_SIZE);
+    if Str.eq(host, "localhost") {
+        return (IpAddrV4.localhost(), true);
+    }
+    let (ip, derr): (IpAddrV4, Error) = Dns.resolve(host);
+    if derr.is_err() { return (IpAddrV4.any(), false); }
+    return (ip, true);
+}
+
+fn json_append_escaped(mut sb: StringBuilder, ptr: i64, slen: i64) -> void {
+    sb.append_byte('"');
+    var i: i64 = 0;
+    while i < slen {
+        let c: i64 = load_u8(ptr + i);
+        if c == '"' { sb.append("\\\""); }
+        else if c == '\\' { sb.append("\\\\"); }
+        else if c == '\n' { sb.append("\\n"); }
+        else if c == '\r' { sb.append("\\r"); }
+        else if c == '\t' { sb.append("\\t"); }
+        else { sb.append_byte(c); }
+        i += 1;
+    }
+    sb.append_byte('"');
+}
+
+// =============================================================================
+// 2. 纯 Mirelia SHA-1 (RFC 3174) 与 MySQL 认证 Scramble (native + caching_sha2)
+// =============================================================================
+
+fn u32_mask(x: i64) -> i64 { return x & 4294967295; }
+
+fn rol32(x: i64, n: i64) -> i64 {
+    let v: i64 = u32_mask(x);
+    return u32_mask((v << n) | (v >> (32 - n)));
+}
+
+fn sha1_bytes(data: []u8) -> StringBuilder {
+    let dp: i64 = data.ptr as i64;
+    let dl: i64 = data.len as i64;
+    let pad_total: i64 = ((dl + 9 + 63) / 64) * 64;
+    let cap: i64 = ((pad_total + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    let buf: i64 = alloc_pages(cap);
+    memset(buf, 0, pad_total);
+    if dl > 0 { memcpy(buf, dp, dl); }
+    store_u8(buf + dl, 128);
+    let bit_len: i64 = dl * 8;
+    var bi: i64 = 0;
+    while bi < 8 {
+        store_u8(buf + pad_total - 1 - bi, (bit_len >> (bi * 8)) & 255);
+        bi += 1;
+    }
+
+    var h0: i64 = 1732584193; // 0x67452301
+    var h1: i64 = 4023233417; // 0xEFCDAB89
+    var h2: i64 = 2562383102; // 0x98BADCFE
+    var h3: i64 = 271733878;  // 0x10325476
+    var h4: i64 = 3285377520; // 0xC3D2E1F0
+
+    let w: i64 = alloc_pages(PAGE_SIZE);
+    var blk: i64 = 0;
+    while blk < pad_total {
+        var i: i64 = 0;
+        while i < 16 {
+            let off: i64 = blk + i * 4;
+            let word: i64 = (load_u8(buf + off) << 24) | (load_u8(buf + off + 1) << 16) | (load_u8(buf + off + 2) << 8) | load_u8(buf + off + 3);
+            store_u64(w + i * 8, u32_mask(word));
+            i += 1;
+        }
+        while i < 80 {
+            let v: i64 = load_u64(w + (i - 3) * 8) ^ load_u64(w + (i - 8) * 8) ^ load_u64(w + (i - 14) * 8) ^ load_u64(w + (i - 16) * 8);
+            store_u64(w + i * 8, rol32(v, 1));
+            i += 1;
+        }
+
+        var a: i64 = h0;
+        var b: i64 = h1;
+        var c: i64 = h2;
+        var d: i64 = h3;
+        var e: i64 = h4;
+        var t: i64 = 0;
+        while t < 80 {
+            var f: i64 = 0;
+            var k: i64 = 0;
+            if t < 20 {
+                f = u32_mask((b & c) | (u32_mask(~b) & d));
+                k = 1518500249; // 0x5A827999
+            } else if t < 40 {
+                f = u32_mask(b ^ c ^ d);
+                k = 1859775393; // 0x6ED9EBA1
+            } else if t < 60 {
+                f = u32_mask((b & c) | (b & d) | (c & d));
+                k = 2400959708; // 0x8F1BBCDC
+            } else {
+                f = u32_mask(b ^ c ^ d);
+                k = 3395469782; // 0xCA62C1D6
+            }
+            let tmp: i64 = u32_mask(rol32(a, 5) + f + e + k + load_u64(w + t * 8));
+            e = d;
+            d = c;
+            c = rol32(b, 30);
+            b = a;
+            a = tmp;
+            t += 1;
+        }
+        h0 = u32_mask(h0 + a);
+        h1 = u32_mask(h1 + b);
+        h2 = u32_mask(h2 + c);
+        h3 = u32_mask(h3 + d);
+        h4 = u32_mask(h4 + e);
+        blk += 64;
+    }
+
+    free_pages(w, PAGE_SIZE);
+    free_pages(buf, cap);
+
+    var out: StringBuilder = StringBuilder.create_with_cap(20);
+    var hs: i64 = alloc_pages(PAGE_SIZE);
+    store_u64(hs + 0, h0); store_u64(hs + 8, h1); store_u64(hs + 16, h2);
+    store_u64(hs + 24, h3); store_u64(hs + 32, h4);
+    var hi: i64 = 0;
+    while hi < 5 {
+        let hv: i64 = load_u64(hs + hi * 8);
+        out.append_byte((hv >> 24) & 255);
+        out.append_byte((hv >> 16) & 255);
+        out.append_byte((hv >> 8) & 255);
+        out.append_byte(hv & 255);
+        hi += 1;
+    }
+    free_pages(hs, PAGE_SIZE);
+    return out;
+}
+
+// mysql_native_password: SHA1(pw) XOR SHA1(salt + SHA1(SHA1(pw)))
+fn scramble_native(password: []u8, salt: []u8) -> StringBuilder {
+    if (password.len as i64) == 0 { return StringBuilder.create_with_cap(1); }
+    var h1: StringBuilder = sha1_bytes(password);
+    var h2: StringBuilder = sha1_bytes(h1.as_slice());
+    var cat: StringBuilder = StringBuilder.create_with_cap(40);
+    cat.append(salt);
+    cat.append(h2.as_slice());
+    h2.destroy();
+    var h3: StringBuilder = sha1_bytes(cat.as_slice());
+    cat.destroy();
+    var out: StringBuilder = StringBuilder.create_with_cap(20);
+    var i: i64 = 0;
+    while i < 20 {
+        out.append_byte(load_u8(h1.buf + i) ^ load_u8(h3.buf + i));
+        i += 1;
+    }
+    h1.destroy();
+    h3.destroy();
+    return out;
+}
+
+// caching_sha2_password: SHA256(pw) XOR SHA256(SHA256(SHA256(pw)) + salt)
+fn scramble_sha2(password: []u8, salt: []u8) -> StringBuilder {
+    if (password.len as i64) == 0 { return StringBuilder.create_with_cap(1); }
+    var h1: StringBuilder = Crypto.sha256_bytes(password);
+    var h2: StringBuilder = Crypto.sha256_bytes(h1.as_slice());
+    var cat: StringBuilder = StringBuilder.create_with_cap(64);
+    cat.append(h2.as_slice());
+    cat.append(salt);
+    h2.destroy();
+    var h3: StringBuilder = Crypto.sha256_bytes(cat.as_slice());
+    cat.destroy();
+    var out: StringBuilder = StringBuilder.create_with_cap(32);
+    var i: i64 = 0;
+    while i < 32 {
+        out.append_byte(load_u8(h1.buf + i) ^ load_u8(h3.buf + i));
+        i += 1;
+    }
+    h1.destroy();
+    h3.destroy();
+    return out;
+}
+
+// =============================================================================
+// 3. Driver Vtable 实现（my_exec_cb / my_query_cb / my_free_cb / my_last_id_cb / my_close_cb）
+//    handle 内存布局：[0] sock_fd, [8] last_insert_id
+// =============================================================================
+
+fn is_mysql_int_type(ft: i64) -> bool {
+    // TINY=1, SHORT=2, LONG=3, LONGLONG=8, INT24=9
+    return ft == 1 || ft == 2 || ft == 3 || ft == 8 || ft == 9;
+}
+
+fn my_exec_or_query(handle: i64, sql_cstr: i64, sql_len: i64, want_json: bool, req_ptr: i64) -> i64 {
+    if handle == 0 || sql_cstr == 0 { return 0; }
+    let fd: i64 = load_u64(handle + 0);
+    let sock: TcpStream = TcpStream.from_fd(fd);
+
+    // Send COM_QUERY (0x03) with seq = 0
+    var cmd: StringBuilder = StringBuilder.create_with_cap(sql_len + 2);
+    cmd.append_byte(3);
+    cmd.append_raw(sql_cstr, sql_len);
+    let wok: bool = my_write_pkt(sock, 0, cmd.buf, cmd.len);
+    cmd.destroy();
+    if !wok {
+        if want_json { return 0; }
+        return -1;
+    }
+
+    let hdr4: i64 = alloc_pages(PAGE_SIZE);
+    let (seq1, pbuf1, plen1, pcap1): (i64, i64, i64, i64) = my_read_pkt(sock, hdr4);
+    if seq1 < 0 || plen1 == 0 {
+        if pbuf1 != 0 && pcap1 > 0 { free_pages(pbuf1, pcap1); }
+        free_pages(hdr4, PAGE_SIZE);
+        if want_json { return 0; }
+        return -1;
+    }
+
+    let first_b: i64 = load_u8(pbuf1);
+    if first_b == 255 {
+        // ERR_Packet (0xFF)
+        free_pages(pbuf1, pcap1);
+        free_pages(hdr4, PAGE_SIZE);
+        if want_json { return 0; }
+        return -1;
+    }
+    if first_b == 0 {
+        // OK_Packet (0x00): header(1) + affected_rows(lenenc) + last_insert_id(lenenc)
+        let (_aff, off1): (i64, i64) = read_lenenc_int(pbuf1, 1, plen1);
+        let (last_id, _off2): (i64, i64) = read_lenenc_int(pbuf1, off1, plen1);
+        store_u64(handle + 8, last_id);
+        free_pages(pbuf1, pcap1);
+        free_pages(hdr4, PAGE_SIZE);
+        if !want_json { return 0; }
+
+        let empty_cap: i64 = PAGE_SIZE;
+        let out_mem: i64 = alloc_pages(empty_cap);
+        store_u64(out_mem, empty_cap);
+        store_u8(out_mem + 8, '[');
+        store_u8(out_mem + 9, ']');
+        store_u8(out_mem + 10, 0);
+        store_u64(req_ptr + 24, 2);
+        return out_mem + 8;
+    }
+
+    // Resultset: first packet is column_count (lenenc int)
+    let (col_count, _): (i64, i64) = read_lenenc_int(pbuf1, 0, plen1);
+    free_pages(pbuf1, pcap1);
+
+    let col_np: i64 = alloc_pages(PAGE_SIZE);
+    let col_nl: i64 = alloc_pages(PAGE_SIZE);
+    let col_ft: i64 = alloc_pages(PAGE_SIZE);
+    let col_bufs: i64 = alloc_pages(PAGE_SIZE);
+    let col_caps: i64 = alloc_pages(PAGE_SIZE);
+
+    var ci: i64 = 0;
+    while ci < col_count && ci < 128 {
+        let (cseq, cbuf, clen, ccap): (i64, i64, i64, i64) = my_read_pkt(sock, hdr4);
+        if cseq < 0 { break; }
+        store_u64(col_bufs + ci * 8, cbuf);
+        store_u64(col_caps + ci * 8, ccap);
+
+        // ColumnDefinition41: catalog, schema, table, org_table, name, org_name, 0x0c, charset(2), col_len(4), col_type(1)
+        var off: i64 = 0;
+        var skip_k: i64 = 0;
+        while skip_k < 4 {
+            let (slen, noff): (i64, i64) = read_lenenc_int(cbuf, off, clen);
+            off = noff + slen;
+            skip_k += 1;
+        }
+        let (nlen, noff2): (i64, i64) = read_lenenc_int(cbuf, off, clen);
+        store_u64(col_np + ci * 8, cbuf + noff2);
+        store_u64(col_nl + ci * 8, nlen);
+        off = noff2 + nlen;
+        // skip org_name
+        let (olen, noff3): (i64, i64) = read_lenenc_int(cbuf, off, clen);
+        off = noff3 + olen;
+        // 0x0c (1) + charset (2) + col_len (4) = 7 bytes before field_type
+        var ftype: i64 = 253; // VAR_STRING
+        if off + 8 <= clen {
+            ftype = load_u8(cbuf + off + 7);
+        }
+        store_u64(col_ft + ci * 8, ftype);
+        ci += 1;
+    }
+
+    // Read intermediate EOF packet (0xFE) after ColumnDefinitions
+    let (eseq, ebuf, elen, ecap): (i64, i64, i64, i64) = my_read_pkt(sock, hdr4);
+    if ebuf != 0 && ecap > 0 { free_pages(ebuf, ecap); }
+
+    // Read TextResultsetRows until EOF (0xFE with plen < 9) or ERR (0xFF)
+    var json_sb: StringBuilder = StringBuilder.create_with_cap(512);
+    json_sb.append_byte('[');
+    var row_cnt: i64 = 0;
+    var had_err: i64 = 0;
+
+    while eseq >= 0 {
+        let (rseq, rbuf, rlen, rcap): (i64, i64, i64, i64) = my_read_pkt(sock, hdr4);
+        if rseq < 0 { had_err = 1; break; }
+        if rlen == 0 {
+            if rbuf != 0 && rcap > 0 { free_pages(rbuf, rcap); }
+            break;
+        }
+        let b0: i64 = load_u8(rbuf);
+        if b0 == 254 && rlen < 9 {
+            free_pages(rbuf, rcap);
+            break;
+        }
+        if b0 == 255 {
+            had_err = 1;
+            free_pages(rbuf, rcap);
+            break;
+        }
+        if want_json {
+            if row_cnt > 0 { json_sb.append_byte(','); }
+            json_sb.append_byte('{');
+            var roff: i64 = 0;
+            var k: i64 = 0;
+            while k < ci && roff < rlen {
+                if k > 0 { json_sb.append_byte(','); }
+                json_append_escaped(json_sb, load_u64(col_np + k * 8), load_u64(col_nl + k * 8));
+                json_sb.append_byte(':');
+                if load_u8(rbuf + roff) == 251 {
+                    // 0xFB = NULL
+                    json_sb.append("null");
+                    roff += 1;
+                } else {
+                    let (vlen, voff): (i64, i64) = read_lenenc_int(rbuf, roff, rlen);
+                    let ft: i64 = load_u64(col_ft + k * 8);
+                    if is_mysql_int_type(ft) && vlen > 0 {
+                        json_sb.append_raw(rbuf + voff, vlen);
+                    } else {
+                        json_append_escaped(json_sb, rbuf + voff, vlen);
+                    }
+                    roff = voff + vlen;
+                }
+                k += 1;
+            }
+            json_sb.append_byte('}');
+            row_cnt += 1;
+        }
+        free_pages(rbuf, rcap);
+    }
+
+    // Free column definition packet buffers
+    var fi: i64 = 0;
+    while fi < ci {
+        let cb: i64 = load_u64(col_bufs + fi * 8);
+        let cc: i64 = load_u64(col_caps + fi * 8);
+        if cb != 0 && cc > 0 { free_pages(cb, cc); }
+        fi += 1;
+    }
+    free_pages(col_np, PAGE_SIZE);
+    free_pages(col_nl, PAGE_SIZE);
+    free_pages(col_ft, PAGE_SIZE);
+    free_pages(col_bufs, PAGE_SIZE);
+    free_pages(col_caps, PAGE_SIZE);
+    free_pages(hdr4, PAGE_SIZE);
+
+    if !want_json {
+        json_sb.destroy();
+        return had_err;
+    }
+    if had_err != 0 {
+        json_sb.destroy();
+        return 0;
+    }
+
+    json_sb.append_byte(']');
+    let out_len: i64 = json_sb.len;
+    let out_cap: i64 = ((out_len + 16 + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE;
+    let out_mem: i64 = alloc_pages(out_cap);
+    store_u64(out_mem, out_cap);
+    memcpy(out_mem + 8, json_sb.buf, out_len);
+    store_u8(out_mem + 8 + out_len, 0);
+    json_sb.destroy();
+    store_u64(req_ptr + 24, out_len);
+    return out_mem + 8;
+}
+
+fn my_exec_cb(req_ptr: i64) -> i64 {
+    return my_exec_or_query(load_u64(req_ptr + 0), load_u64(req_ptr + 8), load_u64(req_ptr + 16), false, req_ptr);
+}
+
+fn my_query_cb(req_ptr: i64) -> i64 {
+    return my_exec_or_query(load_u64(req_ptr + 0), load_u64(req_ptr + 8), load_u64(req_ptr + 16), true, req_ptr);
+}
+
+fn my_free_cb(ptr: i64) -> i64 {
+    if ptr != 0 {
+        let base: i64 = ptr - 8;
+        let cap: i64 = load_u64(base);
+        if cap > 0 { free_pages(base, cap); }
+    }
+    return 0;
+}
+
+fn my_last_id_cb(handle: i64) -> i64 {
+    if handle == 0 { return 0; }
+    return load_u64(handle + 8);
+}
+
+fn my_close_cb(handle: i64) -> i64 {
+    if handle == 0 { return 0; }
+    let fd: i64 = load_u64(handle + 0);
+    if fd >= 0 {
+        let sock: TcpStream = TcpStream.from_fd(fd);
+        var q: StringBuilder = StringBuilder.create_with_cap(4);
+        q.append_byte(1); // COM_QUIT
+        let _ = my_write_pkt(sock, 0, q.buf, q.len);
+        q.destroy();
+        let _ = sock.close();
+    }
+    free_pages(handle, PAGE_SIZE);
+    return 0;
+}
+
+// =============================================================================
+// 4. 公开入口：MySql.connect(host, port, user, password, database) -> (Driver, Error)
+// =============================================================================
+export class MySql {
+    static fn connect(host: []u8, port: i64, user: []u8, password: []u8, database: []u8) -> (Driver, Error) {
+        let empty_drv: Driver = Driver {
+            handle: 0,
+            exec_fn: my_exec_cb,
+            query_json_fn: my_query_cb,
+            free_buf_fn: my_free_cb,
+            last_id_fn: my_last_id_cb,
+            close_fn: my_close_cb
+        };
+
+        let (ip, ip_ok): (IpAddrV4, bool) = resolve_host_ipv4(host);
+        if !ip_ok {
+            return (empty_drv, Error.new(ERR_IO, "mirorm-mysql: failed to resolve host"));
+        }
+
+        let (sock, cerr): (TcpStream, Error) = TcpStream.connect(ip.a, ip.b, ip.c, ip.d, port);
+        if cerr.is_err() {
+            return (empty_drv, Error.new(ERR_IO, "mirorm-mysql: TCP connect failed"));
+        }
+
+        // 1. Read Server Initial Handshake Packet (v10)
+        let hdr4: i64 = alloc_pages(PAGE_SIZE);
+        let (seq0, pbuf, plen, pcap): (i64, i64, i64, i64) = my_read_pkt(sock, hdr4);
+        if seq0 < 0 || plen < 20 || load_u8(pbuf) != 10 {
+            if pbuf != 0 && pcap > 0 { free_pages(pbuf, pcap); }
+            free_pages(hdr4, PAGE_SIZE);
+            let _ = sock.close();
+            return (empty_drv, Error.new(ERR_INVALID, "mirorm-mysql: invalid v10 handshake"));
+        }
+
+        // Skip protocol(1) + server_version NUL-terminated + conn_id(4)
+        var off: i64 = 1;
+        while off < plen && load_u8(pbuf + off) != 0 { off += 1; }
+        off += 1 + 4;
+
+        // auth-plugin-data-part-1 (8 bytes) + filler (1) + cap_low (2) + charset (1) + status (2) + cap_high (2) + auth_len (1) + reserved (10)
+        var salt: StringBuilder = StringBuilder.create_with_cap(24);
+        if off + 8 <= plen { salt.append_raw(pbuf + off, 8); }
+        off += 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
+
+        // auth-plugin-data-part-2 (12 bytes + NUL)
+        if off + 12 <= plen { salt.append_raw(pbuf + off, 12); }
+        off += 13;
+
+        // auth_plugin_name (NUL-terminated)
+        var use_sha2: bool = false;
+        if off < plen {
+            let ps: i64 = off;
+            while off < plen && load_u8(pbuf + off) != 0 { off += 1; }
+            let pname: []u8 = make_slice(pbuf + ps, off - ps);
+            if Str.eq(pname, "caching_sha2_password") {
+                use_sha2 = true;
+            }
+        }
+        free_pages(pbuf, pcap);
+
+        // 2. Build HandshakeResponse41
+        var auth_resp: StringBuilder = StringBuilder.create_with_cap(32);
+        var plugin_name: []u8 = "mysql_native_password";
+        if use_sha2 {
+            auth_resp.destroy();
+            auth_resp = scramble_sha2(password, salt.as_slice());
+            plugin_name = "caching_sha2_password";
+        } else {
+            auth_resp.destroy();
+            auth_resp = scramble_native(password, salt.as_slice());
+        }
+
+        var resp: StringBuilder = StringBuilder.create_with_cap(256);
+        // Capabilities: LONG_PASSWORD(1) | CONNECT_WITH_DB(8) | PROTOCOL_41(512) | TRANSACTIONS(8192) | SECURE_CONNECTION(32768) | PLUGIN_AUTH(524288) = 565769
+        put_u32_le(resp, 565769);
+        put_u32_le(resp, 16777216); // max_packet_size = 16MB
+        resp.append_byte(45);       // utf8mb4_general_ci
+        var z: i64 = 0;
+        while z < 23 { resp.append_byte(0); z += 1; }
+        resp.append(user);
+        resp.append_byte(0);
+        resp.append_byte(auth_resp.len);
+        if auth_resp.len > 0 { resp.append(auth_resp.as_slice()); }
+        resp.append(database);
+        resp.append_byte(0);
+        resp.append(plugin_name);
+        resp.append_byte(0);
+        auth_resp.destroy();
+
+        let wok: bool = my_write_pkt(sock, seq0 + 1, resp.buf, resp.len);
+        resp.destroy();
+        if !wok {
+            salt.destroy();
+            free_pages(hdr4, PAGE_SIZE);
+            let _ = sock.close();
+            return (empty_drv, Error.new(ERR_IO, "mirorm-mysql: HandshakeResponse41 write failed"));
+        }
+
+        // 3. Read Auth result (OK=0x00, AuthMore=0x01, AuthSwitch=0xFE, ERR=0xFF)
+        var authed: bool = false;
+        while true {
+            let (aseq, abuf, alen, acap): (i64, i64, i64, i64) = my_read_pkt(sock, hdr4);
+            if aseq < 0 || alen == 0 {
+                if abuf != 0 && acap > 0 { free_pages(abuf, acap); }
+                break;
+            }
+            let b0: i64 = load_u8(abuf);
+            if b0 == 0 {
+                authed = true;
+                free_pages(abuf, acap);
+                break;
+            } else if b0 == 1 {
+                // caching_sha2_password fast auth success (0x01 0x03) -> next packet is OK
+                free_pages(abuf, acap);
+                continue;
+            } else if b0 == 254 && alen > 1 {
+                // AuthSwitchRequest
+                var so: i64 = 1;
+                while so < alen && load_u8(abuf + so) != 0 { so += 1; }
+                let sw_name: []u8 = make_slice(abuf + 1, so - 1);
+                so += 1;
+                var sw_salt_len: i64 = alen - so;
+                if sw_salt_len > 20 { sw_salt_len = 20; }
+                let sw_salt: []u8 = make_slice(abuf + so, sw_salt_len);
+                var sw_resp: StringBuilder = StringBuilder.create_with_cap(32);
+                if Str.eq(sw_name, "caching_sha2_password") {
+                    sw_resp.destroy();
+                    sw_resp = scramble_sha2(password, sw_salt);
+                } else {
+                    sw_resp.destroy();
+                    sw_resp = scramble_native(password, sw_salt);
+                }
+                let sw_ok: bool = my_write_pkt(sock, aseq + 1, sw_resp.buf, sw_resp.len);
+                sw_resp.destroy();
+                free_pages(abuf, acap);
+                if !sw_ok { break; }
+                continue;
+            } else {
+                free_pages(abuf, acap);
+                break;
+            }
+        }
+        salt.destroy();
+        free_pages(hdr4, PAGE_SIZE);
+
+        if !authed {
+            let _ = sock.close();
+            return (empty_drv, Error.new(ERR_INVALID, "mirorm-mysql: authentication failed"));
+        }
+
+        let handle: i64 = alloc_pages(PAGE_SIZE);
+        store_u64(handle + 0, sock.fd);
+        store_u64(handle + 8, 0);
+
+        let drv: Driver = Driver {
+            handle: handle,
+            exec_fn: my_exec_cb,
+            query_json_fn: my_query_cb,
+            free_buf_fn: my_free_cb,
+            last_id_fn: my_last_id_cb,
+            close_fn: my_close_cb
+        };
+        return (drv, Error.ok());
+    }
+}
