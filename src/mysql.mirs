@@ -13,7 +13,7 @@ import { StringBuilder, Str, make_slice } from "std/str";
 import { TcpStream, IpAddrV4, Dns } from "std/net";
 import { Crypto } from "std/crypto";
 import { Error, ERR_IO, ERR_INVALID } from "std/err";
-import { Driver } from "github.com/FireGuo1145/mirorm/driver";
+import { Driver, DIALECT_MYSQL } from "github.com/FireGuo1145/mirorm/driver";
 
 // =============================================================================
 // 1. Little-Endian / Length-Encoded 编解码与 TCP 精确读写
@@ -556,6 +556,7 @@ export class MySql {
     static fn connect(host: []u8, port: i64, user: []u8, password: []u8, database: []u8) -> (Driver, Error) {
         let empty_drv: Driver = Driver {
             handle: 0,
+            dialect: DIALECT_MYSQL,
             exec_fn: my_exec_cb,
             query_json_fn: my_query_cb,
             free_buf_fn: my_free_cb,
@@ -705,6 +706,7 @@ export class MySql {
 
         let drv: Driver = Driver {
             handle: handle,
+            dialect: DIALECT_MYSQL,
             exec_fn: my_exec_cb,
             query_json_fn: my_query_cb,
             free_buf_fn: my_free_cb,
