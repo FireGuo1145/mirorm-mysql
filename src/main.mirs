@@ -1,23 +1,178 @@
 // src/main.mirs
-// MirORM + mirorm-mysql (纯 Mirelia MySQL Wire Protocol v10) 使用示例
+// MirORM + mirorm-mysql (纯 Mirelia MySQL Wire Protocol v10) 真实 MariaDB/MySQL 端到端全功能测试
 
+import { load_u8 } from "std/cpu";
 import { println } from "std/io";
+import { Str, cstr_len, make_slice } from "std/str";
+import { Env } from "std/env";
+import { JsonDoc } from "std/object";
 import { Orm } from "github.com/FireGuo1145/mirorm/mirorm";
 import { MySql } from "./mysql";
 
+fn env_or(key: []u8, def: []u8) -> []u8 {
+    let p: i64 = Env.get_cstr(key);
+    if p == 0 { return def; }
+    let l: i64 = cstr_len(p);
+    if l <= 0 { return def; }
+    return make_slice(p, l);
+}
+
+fn env_i64(key: []u8, def: i64) -> i64 {
+    let p: i64 = Env.get_cstr(key);
+    if p == 0 { return def; }
+    let l: i64 = cstr_len(p);
+    if l <= 0 { return def; }
+    var v: i64 = 0;
+    var i: i64 = 0;
+    while i < l {
+        let c: i64 = load_u8(p + i);
+        if c >= '0' && c <= '9' { v = v * 10 + (c - '0'); }
+        i += 1;
+    }
+    if v <= 0 { return def; }
+    return v;
+}
+
+fn fail(msg: []u8) -> i64 {
+    println(`[FAIL] ${msg}`);
+    return 1;
+}
+
+// 测试真实 MySQL/MariaDB 事务：不调用 commit() 离开作用域自动执行 ROLLBACK
+fn try_my_order(orm: Orm, user_id: i64, item: []u8, amount: i64, abort_tx: bool) -> []u8 {
+    let (tx, berr) = orm.begin();
+    if berr.is_err() { return "begin_failed"; }
+
+    var doc = JsonDoc.create();
+    doc.set_i64("user_id", user_id);
+    doc.set_str("item", item);
+    doc.set_i64("amount_cents", amount);
+    let (_, ierr) = tx.insert_doc("mirorm_my_orders", doc);
+    if ierr.is_err() { return "insert_failed"; }
+
+    if abort_tx {
+        // 离开作用域自动触发 tx.drop() -> 向 MariaDB/MySQL 发送 ROLLBACK！
+        return "rolled_back";
+    }
+    if tx.commit().is_err() { return "commit_failed"; }
+    return "committed";
+}
+
 fn main() -> i64 {
-    println("=== MirORM + mirorm-mysql (Pure Mirelia Wire Protocol v10) ===");
-    let (drv, err) = MySql.connect("127.0.0.1", 3306, "root", "root", "test");
+    println("=== MirORM + mirorm-mysql Live MariaDB/MySQL Test ===");
+    let port: i64 = env_i64("MYSQL_PORT", 3306);
+    let user: []u8 = env_or("MYSQL_USER", "root");
+    let pass: []u8 = env_or("MYSQL_PASS", "root");
+    let db: []u8 = env_or("MYSQL_DB", "test");
+
+    let (drv, err) = MySql.connect("127.0.0.1", port, user, pass, db);
     if err.is_err() {
-        println("[INFO] No MySQL server running on 127.0.0.1:3306 (expected in offline env).");
-        println("       Run `ccb test` to verify full wire-protocol handshake, CRUD & Tx over loopback TCP!");
-        return 0;
+        println("[INFO] Cannot connect to MySQL/MariaDB on 127.0.0.1 (check MYSQL_PORT/MYSQL_USER/MYSQL_PASS/MYSQL_DB).");
+        return 1;
     }
+
     var orm = Orm.open(drv);
-    let (rows, qerr) = orm.raw_query("SELECT 1 AS ok, 'mirelia' AS engine");
-    if !qerr.is_err() {
-        let j = rows.to_json();
-        println(`[OK] MySQL replied: ${j.as_slice()}`);
+
+    // 1. 查询版本 & 重建临时测试表
+    let _ = orm.drop_table("mirorm_my_orders");
+    let _ = orm.drop_table("mirorm_my_users");
+
+    let (ver_rows, verr) = orm.raw_query("SELECT VERSION() AS ver");
+    if !verr.is_err() {
+        let (vrow, vok) = ver_rows.first();
+        if vok {
+            let vstr: []u8 = vrow.ver.str_or("?");
+            println(`[1/7] Connected: ${vstr}`);
+        }
     }
+
+    if orm.exec("CREATE TABLE mirorm_my_users (id INT AUTO_INCREMENT PRIMARY KEY, email VARCHAR(191) UNIQUE NOT NULL, name VARCHAR(255) NOT NULL, age INT NOT NULL DEFAULT 18, active TINYINT(1) NOT NULL DEFAULT 1) ENGINE=InnoDB").is_err() {
+        return fail("CREATE TABLE mirorm_my_users");
+    }
+    if orm.exec("CREATE TABLE mirorm_my_orders (id INT AUTO_INCREMENT PRIMARY KEY, user_id INT NOT NULL, item VARCHAR(255) NOT NULL, amount_cents INT NOT NULL, FOREIGN KEY (user_id) REFERENCES mirorm_my_users(id)) ENGINE=InnoDB").is_err() {
+        return fail("CREATE TABLE mirorm_my_orders");
+    }
+    println("[2/7] Created temporary InnoDB tables mirorm_my_users & mirorm_my_orders");
+
+    // 2. Repo.create 插入（验证 OK_Packet 自动提取 AUTO_INCREMENT last_insert_id + 防注入转义）
+    var users = orm.repo("mirorm_my_users");
+
+    var u1 = JsonDoc.create();
+    u1.set_str("email", "alice@mirelia.dev");
+    u1.set_str("name", "Alice");
+    u1.set_i64("age", 26);
+    u1.set_bool("active", true);
+    let (alice_id, e1) = users.create(u1);
+    if e1.is_err() || alice_id <= 0 { return fail("insert Alice"); }
+
+    var u2 = JsonDoc.create();
+    u2.set_str("email", "bob@mirelia.dev");
+    u2.set_str("name", "Bob O'Reilly");
+    u2.set_i64("age", 34);
+    u2.set_bool("active", true);
+    let (bob_id, e2) = users.create(u2);
+    if e2.is_err() || bob_id <= 0 { return fail("insert Bob"); }
+
+    var u3 = JsonDoc.create();
+    u3.set_str("email", "charlie@mirelia.dev");
+    u3.set_str("name", "Charlie");
+    u3.set_i64("age", 17);
+    u3.set_bool("active", false);
+    let (_, e3) = users.create(u3);
+    if e3.is_err() { return fail("insert Charlie"); }
+    println(`[3/7] Inserted 3 users: Alice=#${alice_id}, Bob=#${bob_id} (last_insert_id from OK_Packet)`);
+
+    // 3. 流式 QueryBuilder：WHERE + ORDER BY + LIMIT + Row 点号访问
+    var q = orm.table("mirorm_my_users");
+    q.where_gte("age", 18);
+    q.order_by_desc("age");
+    q.limit(10);
+    let (adults, qerr) = q.all();
+    if qerr.is_err() || adults.len() != 2 { return fail("query adults == 2"); }
+    println(`[4/7] Active adults (${adults.len()} rows):`);
+    var i: i64 = 0;
+    while i < adults.len() {
+        let (row, ok) = adults.get(i);
+        if ok {
+            let rid: i64 = row.get_i64_or("id", 0);
+            let rname: []u8 = row.name.str_or("?");
+            let rage: i64 = row.get_i64_or("age", 0);
+            println(`      - #${rid} ${rname} (age=${rage})`);
+        }
+        i += 1;
+    }
+
+    // 4. 真实 InnoDB 事务：RAII 自动 ROLLBACK 与 COMMIT 验证
+    let s1: []u8 = try_my_order(orm, alice_id, "Aborted Item", 99900, true);
+    var orders = orm.repo("mirorm_my_orders");
+    let (cnt_rb, _) = orders.count_all();
+    if cnt_rb != 0 { return fail("MariaDB RAII ROLLBACK failed: count != 0"); }
+
+    let s2: []u8 = try_my_order(orm, alice_id, "Mirelia Mechanical Keyboard", 59900, false);
+    let (cnt_ok, _) = orders.count_all();
+    if cnt_ok != 1 { return fail("MariaDB COMMIT failed: count != 1"); }
+    println(`[5/7] Real InnoDB RAII Tx: rollback(${s1}) -> orders=${cnt_rb}; commit(${s2}) -> orders=${cnt_ok}`);
+
+    // 5. INNER JOIN 联表查询 + JSON 导出
+    var jq = orm.table("mirorm_my_orders");
+    jq.select("mirorm_my_orders.id AS order_id, mirorm_my_users.name AS buyer, mirorm_my_orders.item, mirorm_my_orders.amount_cents");
+    jq.inner_join("mirorm_my_users", "mirorm_my_orders.user_id", "mirorm_my_users.id");
+    let (joined, jerr) = jq.all();
+    if jerr.is_err() || joined.len() != 1 { return fail("INNER JOIN"); }
+    let jjson = joined.to_json();
+    println(`[6/7] JOIN JSON: ${jjson.as_slice()}`);
+
+    // 6. UPDATE + 验证 + 清理临时表
+    var patch = JsonDoc.create();
+    patch.set_i64("age", 27);
+    if users.update_by_id(alice_id, patch).is_err() { return fail("update_by_id"); }
+    let (a_rows, _) = users.find_by_id(alice_id);
+    let (a_row, a_ok) = a_rows.first();
+    if !a_ok || a_row.get_i64_or("age", 0) != 27 { return fail("updated age == 27"); }
+
+    let _ = orm.drop_table("mirorm_my_orders");
+    let _ = orm.drop_table("mirorm_my_users");
+    println("[7/7] Update verified & temporary tables dropped cleanly!");
+    println("=== MirORM + MariaDB/MySQL Live Integration Test: ALL PASSED! ===");
     return 0;
 }

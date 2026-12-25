@@ -711,6 +711,8 @@ export class MySql {
             last_id_fn: my_last_id_cb,
             close_fn: my_close_cb
         };
+        // 开启 ANSI_QUOTES，使标准双引号标识符 ("table", "col") 在 MySQL/MariaDB 下原生生效
+        let _ = drv.exec("SET SESSION sql_mode = CONCAT(@@sql_mode, ',ANSI_QUOTES')");
         return (drv, Error.ok());
     }
 }
